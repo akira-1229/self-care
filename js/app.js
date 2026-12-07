@@ -5,7 +5,8 @@ import { DEMO_CSVS } from './demo.js';
 const $ = (s) => document.querySelector(s);
 const BUILD = document.querySelector('meta[name="app-build"]')?.content || '';
 const SETTINGS_KEY = 'selfcare.settings.v1';
-const CACHE_KEY = 'selfcare.cache.v1';
+const CACHE_KEY = 'selfcare.cache.v1'; // last good read: shown only when the spreadsheet can't be read
+try { localStorage.removeItem('selfcare.book.v1'); } catch { /* ignore */ } // old per-year cache (sheet.js, ≤ v7)
 const DEFAULT_SHEET = 'https://docs.google.com/spreadsheets/d/1-PNYKR85-ep6DJwejzr51eMBJ29sNvUYmmQT6PcopwI/edit';
 const DEFAULTS = {
   sheet: DEFAULT_SHEET, sheetName: '', interval: 5, appName: 'セルフケア',
@@ -70,17 +71,17 @@ function apply(tables, source, sheets) {
   $('#demoBanner').hidden = source !== 'demo';
 }
 
-// years: year sheets to re-read even on a routine refresh (after writing to them)
+// opts.years (set after a write): don't reuse a refresh already in flight — wait for it, then read again
 let loadingP = null;
 async function refresh(opts = {}) {
   if (loadingP) {
     if (!opts.years) return loadingP;
     await loadingP.catch(() => {}); // a write must be followed by a fresh read
   }
-  loadingP = doRefresh(opts);
+  loadingP = doRefresh();
   try { return await loadingP; } finally { loadingP = null; }
 }
-async function doRefresh({ manual = false, years = [] } = {}) {
+async function doRefresh() {
   const url = buildUrl(settings.sheet, settings.sheetName);
   if (!url) {
     apply(demoTables(), 'demo');
@@ -91,7 +92,7 @@ async function doRefresh({ manual = false, years = [] } = {}) {
   loading = true;
   $('#titleCard').classList.add('loading');
   try {
-    const tables = await fetchBook(url, { full: manual, years });
+    const tables = await fetchBook(url); // every year sheet is read again on each refresh
     apply(tables, 'sheet', tables.sheets);
     lastSync = new Date();
     store.set(CACHE_KEY, { url, tables, sheets: tables.sheets, at: lastSync.toISOString() });
@@ -181,11 +182,11 @@ function itemHTML(row, { showPart = false } = {}) {
 
 // ---- writing back (Apps Script web app, gas/Code.gs) ----
 const canWrite = () => !!(settings.gasUrl && settings.gasToken && dataSource && dataSource !== 'demo');
-// shown when 追加・編集 is tapped without the write settings: open the settings tab and explain
+// shown when 編集 is tapped without the write settings: open the settings tab and explain
 function promptWriteSetup() {
   viewer.select(null);
   openSettings();
-  showError('記録の追加・編集には、設定タブで Apps Script のウェブアプリ URL と合言葉（トークン）の入力が必要です。');
+  showError('記録の編集には、設定タブで Apps Script のウェブアプリ URL と合言葉（トークン）の入力が必要です。');
 }
 const rowKey = (r) => `${r._row}@${r._sheet}`;
 const findRow = (key) => data?.rows.find((r) => rowKey(r) === key);
@@ -344,7 +345,7 @@ $('#panelBody').addEventListener('error', (e) => {
   if (e.target.tagName === 'IMG') e.target.closest('.thumb')?.classList.add('broken');
 }, true);
 
-// ---------- 記録の追加・編集 (form → Apps Script → spreadsheet) ----------
+// ---------- 記録の編集 (form → Apps Script → spreadsheet; new records are added in the spreadsheet itself) ----------
 const FIELDS = [['date', '日時'], ['cat', 'カテゴリ'], ['place', '場所'], ['slot', '時間帯'], ['staff', '担当者'], ['costText', '料金'], ['rx', '調剤'], ['note', '特記事項']];
 const SLOTS = ['午前', '午後', '夕方', '夜'];
 const pad = (n) => String(n).padStart(2, '0');
@@ -355,21 +356,20 @@ function knownCats() {
   return cats;
 }
 
+// edit an existing record (row is required)
 function openForm(row) {
+  if (!row) return;
   const back = currentView?.type === 'form' ? currentView.back : currentView;
   currentView = { type: 'form', id: 'form', row, back };
-  const partId = back?.type === 'part' ? back.id : null;
-  const v = row
-    ? { date: ymd(row.dateObj), cat: row.cat, place: row.place, slot: row.slot, staff: row.staff, costText: row.costText, rx: row.rx, note: row.note }
-    : { date: ymd(new Date()), cat: PARTS[partId]?.cats[0] || '' };
+  const v = { date: ymd(row.dateObj), cat: row.cat, place: row.place, slot: row.slot, staff: row.staff, costText: row.costText, rx: row.rx, note: row.note };
   const cats = knownCats();
   const custom = v.cat && !cats.includes(v.cat);
   const input = (k, extra = '') => `<input id="f_${k}" value="${esc(v[k] || '')}" ${extra}>`;
-  $('#panelTitle').textContent = row ? '記録を編集' : '記録を追加';
-  $('#panelSub').textContent = row ? `${row._sheet || '先頭'} シート ${row._row} 行目` : '日時の年のシートに追加されます';
+  $('#panelTitle').textContent = '記録を編集';
+  $('#panelSub').textContent = `${row._sheet || '先頭'} シート ${row._row} 行目`;
   $('#panelBody').innerHTML = `<form class="card rec-form" id="recForm" autocomplete="off">
       <label class="field">日時<input type="date" id="f_date" value="${esc(v.date)}" required></label>
-      ${row && !row.dateObj && row.date ? `<p class="note">元の値：${esc(row.date)}</p>` : ''}
+      ${!row.dateObj && row.date ? `<p class="note">元の値：${esc(row.date)}</p>` : ''}
       <label class="field">カテゴリ<select id="f_catSel">
         <option value="">（選択）</option>
         ${cats.map((c) => `<option ${c === v.cat ? 'selected' : ''}>${esc(c)}</option>`).join('')}
@@ -384,7 +384,7 @@ function openForm(row) {
       <label class="field">特記事項<textarea id="f_note" rows="3">${esc(v.note || '')}</textarea></label>
       <div class="row-btns">
         <button type="button" class="btn" data-form="cancel">キャンセル</button>
-        <button type="submit" class="btn primary">${row ? '保存' : '追加'}</button>
+        <button type="submit" class="btn primary">保存</button>
       </div>
     </form>`;
   showPanel();
@@ -423,23 +423,21 @@ $('#panelBody').addEventListener('submit', async (e) => {
   const record = {};
   for (const [k, label] of FIELDS) {
     // edit: send only what changed, so untouched cells (time of day, formats, formulas) stay as they are
-    const before = row ? (k === 'date' ? ymd(row.dateObj) : row[k] || '') : '';
-    if (!row || v[k] !== before) record[label] = v[k];
+    const before = k === 'date' ? ymd(row.dateObj) : row[k] || '';
+    if (v[k] !== before) record[label] = v[k];
   }
-  if (row && !Object.keys(record).length) { formBack(); return; }
+  if (!Object.keys(record).length) { formBack(); return; }
   const year = +v.date.slice(0, 4);
-  const req = row
-    ? { action: 'update', sheet: row._sheet, row: row._row, record, expect: expectOf(row) }
-    : { action: 'add', record };
+  const req = { action: 'update', sheet: row._sheet, row: row._row, record, expect: expectOf(row) };
   const btn = e.target.querySelector('[type="submit"]');
   btn.disabled = true;
   btn.textContent = '送信中…';
-  const res = await post(req, { years: [year, row?.year].filter(Boolean) });
-  if (!res) { btn.disabled = false; btn.textContent = row ? '保存' : '追加'; return; }
+  const res = await post(req, { years: [year, row.year].filter(Boolean) });
+  if (!res) { btn.disabled = false; btn.textContent = '保存'; return; }
   if (res.skipped?.length) showError(`このシートには「${res.skipped.join('・')}」の列がないため、その項目は書き込まれませんでした。`);
   viewYear = year;
   formBack();
-  toast(row ? '保存しました' : '追加しました');
+  toast('保存しました');
 });
 
 const expectOf = (row) => ({ date: ymd(row.dateObj) || undefined, cat: row.cat });
@@ -477,7 +475,6 @@ function showPanel({ keepScroll = false } = {}) {
   $('#panel').classList.add('open');
   $('#panel').setAttribute('aria-hidden', 'false');
   if (!keepScroll) $('#panelBody').scrollTop = 0;
-  syncAddBtn();
   requestAnimationFrame(() => viewer.setBottomInset($('#panel').offsetHeight));
 }
 function closePanel() {
@@ -487,20 +484,8 @@ function closePanel() {
   $('#panel').classList.remove('open');
   $('#panel').setAttribute('aria-hidden', 'true');
   viewer.setBottomInset(0);
-  syncAddBtn();
 }
 $('#btnClosePanel').addEventListener('click', closePanel);
-
-// header ＋ button: shown on record views (part / all / summary / face); hidden on form / settings / closed panel
-const ADD_VIEWS = ['part', 'all', 'summary', 'face'];
-function syncAddBtn() {
-  const open = $('#panel').classList.contains('open');
-  $('#btnAdd').hidden = !(open && ADD_VIEWS.includes(currentView?.type));
-}
-$('#btnAdd').addEventListener('click', () => {
-  if (canWrite()) { openForm(null); return; }
-  promptWriteSetup();
-});
 
 // swipe left / right on the records to change the year
 (() => {
@@ -577,7 +562,7 @@ function openSettings() {
       <label class="field">Apps Script ウェブアプリの URL<input type="url" id="setGasUrl" value="${esc(s.gasUrl)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"></label>
       <label class="field">トークン（Apps Script の TOKEN と同じ合言葉）<input id="setGasToken" value="${esc(s.gasToken)}" autocomplete="off"></label>
       <div class="row-btns"><button class="btn primary" data-action="saveGas">保存</button><button class="btn" data-action="copyGas">スクリプトをコピー</button></div>
-      <p class="note">${s.gasUrl && s.gasToken ? '設定済み：記録の追加・編集ができます。' : '未設定のあいだは読み取り専用です。'}<br>
+      <p class="note">${s.gasUrl && s.gasToken ? '設定済み：記録の編集ができます。' : '未設定のあいだは読み取り専用です。'}<br>
       ① 管理表で「拡張機能 → Apps Script」を開く ② コピーしたスクリプトを貼り付け、TOKEN を合言葉に変えて保存
       ③「デプロイ → 新しいデプロイ → ウェブアプリ」（実行ユーザー：自分／アクセス：全員）④ 出てきた URL と合言葉をここに入れて保存</p>
     </section>`;
