@@ -54,8 +54,9 @@ export function buildUrl(input, sheetName) {
 // is read. A year without a sheet makes gviz fall back to the first tab, so a sheet only counts when its
 // dates really are in that year. Returns a list of tables ([header, ...rows]), oldest year first, with
 // `.sheets` = the sheet (tab) name of each table ("#gid=…" or "" = first tab when the name is unknown).
-// `years`: year sheets to re-read even on a routine refresh (e.g. one that was just written to).
-const BOOK_KEY = 'selfcare.book.v1';
+// Every call reads every year sheet again (no cache here), so any change made in the spreadsheet — in any
+// year — shows up on the next refresh. The fallback for offline / failed reads is app.js's CACHE_KEY.
+// If any year sheet fails to load, the whole read fails (rather than silently dropping that year).
 const withSheets = (tables, sheets) => Object.assign(tables, { sheets });
 function sheetOfUrl(url) {
   const name = (url.match(/[?&]sheet=([^&#]*)/) || [])[1];
@@ -63,40 +64,29 @@ function sheetOfUrl(url) {
   const gid = (url.match(/[?&#]gid=(\d+)/) || [])[1];
   return gid ? `#gid=${gid}` : '';
 }
-export async function fetchBook(url, { full = false, years: reread = [] } = {}) {
-  const also = reread.map(Number);
+export async function fetchBook(url) {
   if (!/\/gviz\/tq/.test(url) || /[?&](sheet|gid)=/.test(url)) return withSheets([await fetchSheet(url)], [sheetOfUrl(url)]);
-  let cache = null;
-  try { cache = JSON.parse(localStorage.getItem(BOOK_KEY)); } catch { /* none */ }
-  if (cache?.url !== url) cache = null;
   const thisYear = new Date().getFullYear();
   const yearSheet = async (y) => {
     const t = await fetchSheet(`${url}&sheet=${y}`);
     return isYearTable(t, y) ? t : null;
   };
-  const tables = { ...(cache?.tables || {}) };
-  const fresh = cache && !full && Date.now() - cache.at < 24 * 3600e3;
-  if (fresh) {
-    // routine refresh: only this year and last year can still change
-    for (const y of new Set([thisYear + 1, thisYear, thisYear - 1, ...also])) {
-      const t = await yearSheet(y).catch(() => undefined);
-      if (t) tables[y] = t; else if (t === null && (y === thisYear + 1 || also.includes(y))) delete tables[y];
-    }
-  } else {
-    // discover the year sheets, newest first, six at a time, until a whole batch is empty
-    let firstError = null;
-    for (let top = thisYear + 1, found = false; top > thisYear - 60; top -= 6) {
-      const ys = Array.from({ length: 6 }, (_, i) => top - i);
-      const got = await Promise.all(ys.map((y) => yearSheet(y).catch((e) => { firstError ||= e; return null; })));
-      got.forEach((t, i) => { if (t) tables[ys[i]] = t; else delete tables[ys[i]]; });
-      if (got.some(Boolean)) found = true;
-      else if (found) break;
-      else if (firstError) throw firstError; // nothing readable at all (not shared, offline, …)
-    }
+  // discover (and read) the year sheets, newest first, six at a time, until a whole batch is empty
+  const tables = {};
+  let firstError = null;
+  for (let top = thisYear + 1, found = false; top > thisYear - 60; top -= 6) {
+    const ys = Array.from({ length: 6 }, (_, i) => top - i);
+    const got = await Promise.all(ys.map((y) => yearSheet(y).catch((e) => { firstError ||= e; return null; })));
+    got.forEach((t, i) => { if (t) tables[ys[i]] = t; });
+    if (got.some(Boolean)) found = true;
+    else if (found) break;
+    else if (firstError) throw firstError; // nothing readable at all (not shared, offline, …)
   }
+  // a year that failed to load would otherwise just vanish from the list: fail the whole read instead,
+  // so the app keeps showing what it already has (or its cache) and reports the error
+  if (firstError) throw firstError;
   const years = Object.keys(tables).map(Number).sort((a, b) => a - b);
   if (!years.length) return withSheets([await fetchSheet(url)], ['']); // not a per-year workbook
-  try { localStorage.setItem(BOOK_KEY, JSON.stringify({ url, at: fresh ? cache.at : Date.now(), tables })); } catch { /* full */ }
   return withSheets(years.map((y) => tables[y]), years.map(String));
 }
 
